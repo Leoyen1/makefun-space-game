@@ -10,6 +10,7 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -26,8 +27,12 @@ if (!existsSync(gameDir)) throw new Error('main.ts: game/ is missing');
 if (!existsSync(shotsDir)) throw new Error('main.ts: screenshots/ is missing');
 
 // Start from a clean output directory so stale files can never leak in.
-rmSync(outDir, { recursive: true, force: true });
+// Only the entries inside it are removed: in the grader /output itself is
+// a mount point the program may not remove, rename, recreate or chmod.
 mkdirSync(outDir, { recursive: true });
+for (const entry of readdirSync(outDir)) {
+  rmSync(join(outDir, entry), { recursive: true, force: true });
+}
 
 cpSync(gameDir, join(outDir, 'game'), { recursive: true });
 cpSync(shotsDir, join(outDir, 'screenshots'), { recursive: true });
