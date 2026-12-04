@@ -1,87 +1,106 @@
-// Kestrel Reach — the ship. One job: how the Wayfinder moves: thrust, drift,
-// autopilot, fuel and the trail it leaves behind.
+// The SS Wayfinder: thrust physics, drift and the autopilot.
+// Autopilot rules (they matter — a sloppy pilot orbits its target forever):
+// brake against velocity, thrust only when roughly facing the steering
+// direction, and snap velocity to zero on arrival so the ship holds station.
 
-import { SHIP, WORLD } from './config.js';
+import { SHIP } from './config.js';
+import { angleDiff, angleTo, clamp, dist2 } from './random.js';
 
-export function createShip(x, y) {
+export function createShip() {
   return {
-    x, y,
-    vx: 0, vy: 0,
-    angle: -Math.PI / 2, // facing up
+    x: SHIP.startX,
+    y: SHIP.startY,
+    vx: 0,
+    vy: 0,
+    angle: 0,            // facing, radians; 0 = east
     fuel: SHIP.fuelMax,
     hull: SHIP.hullMax,
-    cargo: { he3: 0, ti: 0, xeno: 0, relic: 0 },
     thrusting: false,
-    autopilot: null, // {x, y} or null
-    speed: 0,
-    trail: [], // {x, y, life} exhaust particles
+    autopilot: null,     // { x, y } or null
+    docked: false,
   };
 }
 
-/**
- * Step the ship for dt seconds. `thrust` is -1..1 along the facing angle (W/S),
- * `strafe` -1..1 sideways (A/D turn instead — see input), `turn` -1..1 to rotate.
- * Autopilot overrides manual thrust when set: steer toward the target, brake
- * inside 40 units, and clear the target on arrival.
- */
-export function stepShip(ship, controls, dt) {
+export function setAutopilot(ship, x, y) {
+  ship.autopilot = { x, y };
+}
+
+export function clearAutopilot(ship) {
+  ship.autopilot = null;
+}
+
+// Manual thrust: keys { up, down, left, right } push the ship in screen
+// directions; the nose follows the velocity. Returns true while thrusting.
+function manualThrust(ship, keys, dt) {
   let ax = 0;
   let ay = 0;
-  ship.thrusting = false;
+  if (keys.up) ay -= 1;
+  if (keys.down) ay += 1;
+  if (keys.left) ax -= 1;
+  if (keys.right) ax += 1;
+  if (ax === 0 && ay === 0) return false;
+  const len = Math.hypot(ax, ay);
+  ax /= len;
+  ay /= len;
+  ship.vx += ax * SHIP.accel * dt;
+  ship.vy += ay * SHIP.accel * dt;
+  ship.angle = Math.atan2(ay, ax);
+  return true;
+}
 
-  if (ship.autopilot) {
-    const dx = ship.autopilot.x - ship.x;
-    const dy = ship.autopilot.y - ship.y;
-    const dist = Math.hypot(dx, dy);
-    if (dist <= 18) {
-      // Arrived: docking thrusters kill the drift, so the ship holds station.
-      ship.autopilot = null;
-      ship.vx = 0;
-      ship.vy = 0;
-      ship.speed = 0;
-    } else if (ship.fuel > 0) {
-      // Ease in: slow down when close, and brake when faster than the approach
-      // speed allows. Thrust only once roughly facing the steering direction,
-      // so no fuel is wasted pushing sideways while turning.
-      const cur = Math.hypot(ship.vx, ship.vy);
-      const desired = Math.min(SHIP.maxSpeed, 55 + dist * 0.4);
-      const braking = cur > desired;
-      const steer = braking ? Math.atan2(-ship.vy, -ship.vx) : Math.atan2(dy, dx);
-      let diff = steer - ship.angle;
-      while (diff > Math.PI) diff -= Math.PI * 2;
-      while (diff < -Math.PI) diff += Math.PI * 2;
-      ship.angle += Math.max(-SHIP.turnRate * dt, Math.min(SHIP.turnRate * dt, diff));
-      let aligned = steer - ship.angle;
-      while (aligned > Math.PI) aligned -= Math.PI * 2;
-      while (aligned < -Math.PI) aligned += Math.PI * 2;
-      if (Math.abs(aligned) < 0.6 && (braking || cur < desired)) {
-        ax = Math.cos(ship.angle) * SHIP.thrust;
-        ay = Math.sin(ship.angle) * SHIP.thrust;
-        ship.thrusting = true;
-      }
+// Autopilot: steer toward the target, braking against sideways drift.
+// Thrust only while the nose is within ~0.6 rad of the steering direction.
+function autopilotThrust(ship, dt) {
+  const t = ship.autopilot;
+  if (!t) return false;
+  const dx = t.x - ship.x;
+  const dy = t.y - ship.y;
+  const dist = Math.hypot(dx, dy);
+  const speed = Math.hypot(ship.vx, ship.vy);
+  if (dist <= 8 && speed < 25) {
+    ship.vx = 0;
+    ship.vy = 0;
+    ship.autopilot = null;
+    return false;
+  }
+  // Desired velocity: cruise toward the target, slowing as we close in.
+  const cruise = clamp(dist * 0.9, 40, 235);
+  const wantVx = (dx / (dist || 1)) * cruise;
+  const wantVy = (dy / (dist || 1)) * cruise;
+  const steerX = wantVx - ship.vx;
+  const steerY = wantVy - ship.vy;
+  const steerLen = Math.hypot(steerX, steerY);
+  if (steerLen < 4) return false;
+  const steerAngle = Math.atan2(steerY, steerX);
+  const diff = angleDiff(ship.angle, steerAngle);
+  // Turn the nose toward the steering direction first.
+  const turn = clamp(diff, -SHIP.turnRate * dt, SHIP.turnRate * dt);
+  ship.angle += turn;
+  // Thrust only when roughly facing where we need to go.
+  if (Math.abs(angleDiff(ship.angle, steerAngle)) < 0.6) {
+    ship.vx += Math.cos(ship.angle) * SHIP.accel * dt;
+    ship.vy += Math.sin(ship.angle) * SHIP.accel * dt;
+    return true;
+  }
+  return false;
+}
+
+export function stepShip(ship, keys, dt) {
+  let thrusting = false;
+  if (ship.fuel > 0) {
+    if (keys.up || keys.down || keys.left || keys.right) {
+      clearAutopilot(ship);
+      thrusting = manualThrust(ship, keys, dt);
+    } else if (ship.autopilot) {
+      thrusting = autopilotThrust(ship, dt);
     }
   } else {
-    // Manual: A/D rotate, W thrust forward, S brake/reverse.
-    ship.angle += controls.turn * SHIP.turnRate * dt;
-    if (controls.thrust !== 0 && ship.fuel > 0) {
-      const t = controls.thrust > 0 ? 1 : 0.45;
-      ax = Math.cos(ship.angle) * SHIP.thrust * t * Math.abs(controls.thrust);
-      ay = Math.sin(ship.angle) * SHIP.thrust * t * Math.abs(controls.thrust);
-      ship.thrusting = true;
-    }
+    ship.autopilot = null;
   }
-
-  if (ship.thrusting) {
+  if (thrusting) {
     ship.fuel = Math.max(0, ship.fuel - SHIP.fuelBurn * dt);
-    // Exhaust particles trail behind the ship.
-    const bx = ship.x - Math.cos(ship.angle) * 16;
-    const by = ship.y - Math.sin(ship.angle) * 16;
-    ship.trail.push({ x: bx, y: by, life: 0.5 });
   }
-
-  ship.vx += ax * dt;
-  ship.vy += ay * dt;
-  // Drag: space is not quite empty in the Reach.
+  // Drag + integrate.
   const damp = Math.exp(-SHIP.drag * dt);
   ship.vx *= damp;
   ship.vy *= damp;
@@ -90,21 +109,31 @@ export function stepShip(ship, controls, dt) {
     ship.vx = (ship.vx / speed) * SHIP.maxSpeed;
     ship.vy = (ship.vy / speed) * SHIP.maxSpeed;
   }
-  const px = ship.x;
-  const py = ship.y;
-  ship.x = Math.max(24, Math.min(WORLD.width - 24, ship.x + ship.vx * dt));
-  ship.y = Math.max(24, Math.min(WORLD.height - 24, ship.y + ship.vy * dt));
-  // Soft bounce off the sector edge.
-  if (ship.x === 24 || ship.x === WORLD.width - 24) ship.vx *= -0.4;
-  if (ship.y === 24 || ship.y === WORLD.height - 24) ship.vy *= -0.4;
-  ship.speed = Math.hypot(ship.vx, ship.vy);
-  const moved = Math.hypot(ship.x - px, ship.y - py);
-  for (const p of ship.trail) p.life -= dt;
-  ship.trail = ship.trail.filter((p) => p.life > 0);
-  return moved;
+  ship.x += ship.vx * dt;
+  ship.y += ship.vy * dt;
+  // Sector walls are soft: bounce back in, scrubbing a little hull.
+  if (ship.x < 20) { ship.x = 20; ship.vx = Math.abs(ship.vx) * 0.4; }
+  if (ship.x > 3580) { ship.x = 3580; ship.vx = -Math.abs(ship.vx) * 0.4; }
+  if (ship.y < 20) { ship.y = 20; ship.vy = Math.abs(ship.vy) * 0.4; }
+  if (ship.y > 2180) { ship.y = 2180; ship.vy = -Math.abs(ship.vy) * 0.4; }
+  ship.thrusting = thrusting;
+  // Keep the facing angle wrapped so it never grows without bound.
+  if (ship.angle > Math.PI || ship.angle <= -Math.PI) {
+    ship.angle = Math.atan2(Math.sin(ship.angle), Math.cos(ship.angle));
+  }
+  return thrusting;
 }
 
-/** Point the ship at a world position and fly there. */
-export function setAutopilot(ship, x, y) {
-  ship.autopilot = { x, y };
+export function shipSpeed(ship) {
+  return Math.hypot(ship.vx, ship.vy);
 }
+
+export function isDriftingDead(ship) {
+  return ship.fuel <= 0 && shipSpeed(ship) < 6;
+}
+
+export function angleToTarget(ship, x, y) {
+  return angleTo(ship.x, ship.y, x, y);
+}
+
+export { dist2 };

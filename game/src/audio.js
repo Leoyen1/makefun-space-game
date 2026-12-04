@@ -1,73 +1,123 @@
-// Kestrel Reach — sound. One job: small synthesized effects through WebAudio.
-// No audio files, no network: every sound is an oscillator shaped in code.
-// Audio starts only after a user gesture; shot mode never touches it.
+// Synthesized sound: every effect is built with WebAudio oscillators and
+// filtered noise. No audio files, no network — the AudioContext starts on
+// the first user gesture.
 
-let ctx = null;
-let muted = false;
-let hum = null;
+export function createAudio() {
+  let ctx = null;
+  let master = null;
+  let muted = false;
+  let thrustNodes = null;
 
-export function ensureAudio() {
-  if (ctx || muted) return;
-  try {
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return;
-    ctx = new AC();
-    // A low engine hum while thrusting, kept quiet.
-    hum = ctx.createOscillator();
-    const gain = ctx.createGain();
-    gain.gain.value = 0;
-    hum.type = 'sawtooth';
-    hum.frequency.value = 48;
+  function ensure() {
+    if (ctx) {
+      if (ctx.state === 'suspended') ctx.resume();
+      return true;
+    }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return false;
+      ctx = new AC();
+      master = ctx.createGain();
+      master.gain.value = 0.5;
+      master.connect(ctx.destination);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function tone(freq, dur, type = 'sine', vol = 0.2, slideTo = null, delay = 0) {
+    if (!ctx || muted) return;
+    const t0 = ctx.currentTime + delay;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t0);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    osc.connect(g);
+    g.connect(master);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.05);
+  }
+
+  function noiseBurst(dur, vol, filterFreq, delay = 0) {
+    if (!ctx || muted) return;
+    const t0 = ctx.currentTime + delay;
+    const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.value = 220;
-    hum.connect(filter);
-    filter.connect(gain);
-    gain.connect(ctx.destination);
-    hum.start();
-    hum._gain = gain;
-  } catch {
-    ctx = null;
-  }
-}
-
-export function setThrustHum(on) {
-  if (!ctx || !hum) return;
-  try {
-    hum._gain.gain.linearRampToValueAtTime(on ? 0.035 : 0, ctx.currentTime + 0.15);
-  } catch { /* audio is decoration, never fatal */ }
-}
-
-export function toggleMute() {
-  muted = !muted;
-  if (muted && ctx) {
-    try { ctx.close(); } catch { /* ignore */ }
-    ctx = null;
-    hum = null;
-  }
-  return muted;
-}
-
-function blip(freqA, freqB, dur, type, vol) {
-  if (!ctx || muted) return;
-  try {
-    const o = ctx.createOscillator();
+    filter.frequency.value = filterFreq;
     const g = ctx.createGain();
-    o.type = type || 'sine';
-    o.frequency.setValueAtTime(freqA, ctx.currentTime);
-    o.frequency.exponentialRampToValueAtTime(Math.max(20, freqB), ctx.currentTime + dur);
-    g.gain.setValueAtTime(vol || 0.08, ctx.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + dur);
-    o.connect(g);
-    g.connect(ctx.destination);
-    o.start();
-    o.stop(ctx.currentTime + dur + 0.02);
-  } catch { /* ignore */ }
-}
+    g.gain.setValueAtTime(vol, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(master);
+    src.start(t0);
+  }
 
-export function sfxScan() { blip(620, 1240, 0.5, 'sine', 0.07); }
-export function sfxHarvest() { blip(330, 180, 0.35, 'triangle', 0.08); }
-export function sfxDiscovery() { blip(523, 1046, 0.7, 'sine', 0.09); blip(784, 1568, 0.9, 'sine', 0.05); }
-export function sfxWin() { [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => blip(f, f, 0.4, 'sine', 0.08), i * 140)); }
-export function sfxLose() { blip(220, 55, 1.1, 'sawtooth', 0.07); }
-export function sfxClick() { blip(880, 880, 0.06, 'square', 0.04); }
+  return {
+    ensure,
+    get muted() { return muted; },
+    toggleMute() {
+      muted = !muted;
+      if (master) master.gain.value = muted ? 0 : 0.5;
+      this.setThrust(false);
+      return muted;
+    },
+    click() { tone(660, 0.07, 'triangle', 0.15); },
+    scanStart() { tone(420, 0.5, 'sine', 0.14, 980); },
+    scanDone() { tone(880, 0.18, 'sine', 0.2); tone(1320, 0.25, 'sine', 0.15, null, 0.09); },
+    harvestStart() { tone(220, 0.7, 'sawtooth', 0.06, 330); },
+    harvestDone() {
+      tone(523, 0.14, 'triangle', 0.2);
+      tone(659, 0.14, 'triangle', 0.2, null, 0.1);
+      tone(784, 0.22, 'triangle', 0.2, null, 0.2);
+    },
+    discover() {
+      tone(392, 0.3, 'sine', 0.22);
+      tone(587, 0.3, 'sine', 0.2, null, 0.12);
+      tone(880, 0.5, 'sine', 0.2, null, 0.24);
+      noiseBurst(0.4, 0.08, 3200, 0.05);
+    },
+    alarm() { tone(196, 0.35, 'square', 0.12, 147); tone(196, 0.35, 'square', 0.12, 147, 0.4); },
+    dock() { tone(440, 0.2, 'triangle', 0.18); tone(660, 0.3, 'triangle', 0.18, null, 0.12); },
+    win() {
+      [523, 659, 784, 1047].forEach((f, i) => tone(f, 0.4, 'triangle', 0.2, null, i * 0.14));
+    },
+    lose() {
+      tone(330, 0.5, 'sawtooth', 0.12, 110);
+      tone(220, 0.8, 'sawtooth', 0.1, 82, 0.4);
+    },
+    setThrust(on) {
+      if (!ctx || muted) {
+        if (thrustNodes) { try { thrustNodes.gain.gain.value = 0; } catch (e) {} }
+        return;
+      }
+      if (!thrustNodes) {
+        const osc = ctx.createOscillator();
+        osc.type = 'sawtooth';
+        osc.frequency.value = 55;
+        const filter = ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.value = 320;
+        const g = ctx.createGain();
+        g.gain.value = 0;
+        osc.connect(filter);
+        filter.connect(g);
+        g.connect(master);
+        osc.start();
+        thrustNodes = { osc, gain: g };
+      }
+      thrustNodes.gain.gain.setTargetAtTime(on ? 0.05 : 0, ctx.currentTime, 0.08);
+    },
+  };
+}

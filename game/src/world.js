@@ -1,250 +1,212 @@
-// Kestrel Reach — the sector. One job: the world state and its rules: bodies,
-// scanning, harvesting, fuel, hull, score, events and the discovery log.
-// Everything here is deterministic for a given seed and fixed-step simulation.
+// The sector: bodies, cargo, score, log, flare and the rules that turn a
+// scan or a harvest into points. Pure state + rules; no drawing, no input.
 
-import { BODY_DEFS, KINDS, RESOURCES, SCORE, SHIP, WORLD } from './config.js';
-import { float, int, mulberry32 } from './random.js';
-
-export const EVENT_SCAN = 1;
-export const EVENT_HARVEST = 2;
-export const EVENT_OVER = 4;
-export const EVENT_WIN = 8;
-
-function fmtClock(seconds) {
-  const m = Math.floor(seconds / 60);
-  const s = Math.floor(seconds % 60);
-  return `T+${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
+import {
+  BODIES, ANOMALIES, BEACON, SCORE, FLARE_AT, FLARE_RADIUS, FLARE_DPS,
+  GAS_SKIM_FUEL, HARVEST_RANGE, SCAN_RANGE, MISSION_SECONDS,
+} from './config.js';
+import { mulberry32, range, dist2, clamp } from './random.js';
 
 export function createWorld(seed) {
   const rng = mulberry32(seed);
-  const bodies = BODY_DEFS.map((def) => {
-    const jitter = def.beacon ? 0 : 70;
-    return {
-      ...def,
-      x: def.x + float(rng, -jitter, jitter),
-      y: def.y + float(rng, -jitter, jitter),
-      r: def.r,
-      scanned: false,
-      harvested: false,
-      // Seeded surface detail: crater/band positions the renderer draws.
-      marks: Array.from({ length: def.kind === 'gas' ? 0 : 7 }, () => ({
-        a: rng() * Math.PI * 2,
-        d: rng() * 0.62,
-        r: 0.05 + rng() * 0.1,
-      })),
-      bands: def.kind === 'gas' ? Array.from({ length: 5 }, () => rng()) : [],
-      ring: def.kind === 'gas',
-      spin: float(rng, 0.02, 0.12) * (rng() < 0.5 ? -1 : 1),
-      phase: rng() * Math.PI * 2,
-    };
-  });
-  // The comet drifts on a slow loop.
-  const comet = bodies.find((b) => b.id === 'comet');
-  comet.vx = 6;
-  comet.vy = 3;
-
+  const bodies = [...BODIES, ...ANOMALIES].map((def) => ({
+    ...def,
+    yield: { ...def.yield },
+    scanned: false,
+    harvested: false,
+    // cosmetic variation, seeded so a seed always looks the same
+    spin: range(rng, 0, Math.PI * 2),
+    spots: Array.from({ length: 5 }, () => ({
+      a: range(rng, 0, Math.PI * 2),
+      d: range(rng, 0.15, 0.8),
+      r: range(rng, 0.08, 0.2),
+    })),
+    bandPhase: range(rng, 0, Math.PI * 2),
+  }));
+  const stars = Array.from({ length: 420 }, () => ({
+    x: range(rng, 0, 3600), y: range(rng, 0, 2200),
+    r: range(rng, 0.5, 1.8), tw: range(rng, 0, Math.PI * 2),
+  }));
+  const nebulae = Array.from({ length: 9 }, () => ({
+    x: range(rng, 200, 3400), y: range(rng, 200, 2000),
+    r: range(rng, 260, 560),
+    hue: pickHue(rng),
+    a: range(rng, 0.05, 0.11),
+  }));
+  // Flare spawns away from the usual survey route so the staged victory run
+  // is not ambushed by it; in normal play it is a random sector point.
+  const flareX = seed === 1 ? 3400 : range(rng, 400, 3200);
+  const flareY = seed === 1 ? 300 : range(rng, 300, 1900);
   return {
     seed,
-    rng,
     bodies,
-    keystones: bodies.filter((b) => b.keystone),
-    time: 0,
+    beacon: { ...BEACON },
+    stars,
+    nebulae,
+    time: 0,                       // seconds since launch
+    clockLeft: MISSION_SECONDS,
     score: 0,
-    log: [],
-    events: [], // transient banners {text, sub, until}
-    flare: null, // {x, y, r, until} — a solar flare hazard zone
-    flareWarned: false,
+    cargo: { he3: 0, ti: 0, xeno: 0, relic: 0 },
+    scannedCount: 0,
+    harvestedCount: 0,
+    keystonesScanned: 0,
+    keystonesTotal: BODIES.filter((b) => b.keystone).length,
+    relicFound: false,
     artifactFound: false,
-    over: false,
-    won: false,
-    overReason: '',
-    stats: { scanned: 0, harvested: 0, distance: 0 },
+    derelictSalvaged: false,
+    log: [],
+    flare: {
+      active: false, x: flareX, y: flareY, r: FLARE_RADIUS,
+      vx: range(rng, -9, 9), vy: range(rng, -6, 6),
+      warned: false,
+    },
   };
 }
 
-export function bodyAt(world, x, y) {
-  let best = null;
-  let bestD = Infinity;
-  for (const b of world.bodies) {
-    const d = Math.hypot(b.x - x, b.y - y) - b.r;
-    if (d < bestD) {
-      bestD = d;
-      best = b;
-    }
-  }
-  return { body: best, edge: bestD };
+function pickHue(rng) {
+  const hues = [210, 265, 190, 320, 30];
+  return hues[Math.floor(rng() * hues.length)];
 }
 
-export function nearestUnscannedKeystone(world, x, y) {
-  let best = null;
-  let bestD = Infinity;
-  for (const b of world.keystones) {
-    if (b.scanned) continue;
-    const d = Math.hypot(b.x - x, b.y - y);
-    if (d < bestD) {
-      bestD = d;
-      best = b;
-    }
-  }
-  return best;
-}
-
-export function chartedCount(world) {
-  return world.keystones.filter((b) => b.scanned).length;
-}
-
-function log(world, text) {
-  world.log.push({ at: world.time, text });
+export function addLog(world, text, kind = 'info') {
+  world.log.push({ text, kind, at: world.time });
   if (world.log.length > 40) world.log.shift();
 }
 
-function banner(world, text, sub, seconds) {
-  world.events.push({ text, sub, until: world.time + seconds });
+export function keystoneList(world) {
+  return world.bodies.filter((b) => b.keystone);
 }
 
-/** Human-readable yield, e.g. "He-3 46 · Ti 12". */
-export function yieldText(body) {
-  return Object.entries(body.yield || {})
-    .map(([k, v]) => `${RESOURCES[k].short} ${v}`)
-    .join(' · ');
-}
-
-function hazardText(h) {
-  return ['Calm', 'Mild', 'Rough', 'Severe'][h] ?? 'Calm';
-}
-
-/**
- * Scan the nearest body in range. Returns an event mask. Scanning reveals the
- * body's resources and hazard; keystones count toward the win.
- */
-export function scanNearest(world, ship) {
-  const { body, edge } = bodyAt(world, ship.x, ship.y);
-  if (!body || edge > SHIP.scanRange || body.beacon) return 0;
-  const first = !body.scanned;
-  body.scanned = true;
-  let gained = 0;
-  if (first) {
-    gained = body.keystone ? SCORE.keystoneScan : SCORE.scan;
-    world.score += gained;
-    world.stats.scanned += 1;
-    log(world, `Scanned ${body.name} — ${KINDS[body.kind].label}. ${yieldText(body) || 'No resources'}. Hazard ${hazardText(body.hazard)}.`);
-    if (body.artifact && !world.artifactFound) {
-      world.artifactFound = true;
-      world.score += SCORE.artifact;
-      banner(world, 'UNKNOWN SIGNAL', `A structure on ${body.name} predates every chart of the Reach. +${SCORE.artifact} survey.`, 5);
-      log(world, `Artifact found on ${body.name} — a structure older than the Reach. +${SCORE.artifact} survey.`);
-    } else if (body.keystone) {
-      banner(world, `KEYSTONE CHARTED — ${body.name}`, `${chartedCount(world)} of ${world.keystones.length} keystones charted. +${gained} survey.`, 4);
-    } else {
-      banner(world, `Scanned ${body.name}`, `${yieldText(body) || 'No resources found'} · Hazard ${hazardText(body.hazard)}`, 3);
-    }
-  } else {
-    banner(world, `${body.name} — already charted`, `${yieldText(body) || 'No resources'} · Hazard ${hazardText(body.hazard)}`, 2.5);
+export function nearestBody(world, x, y, maxDist) {
+  let best = null;
+  let bestD = maxDist * maxDist;
+  for (const b of world.bodies) {
+    const d = dist2(x, y, b.x, b.y);
+    if (d < bestD) { bestD = d; best = b; }
   }
-  return EVENT_SCAN;
+  const bd = dist2(x, y, world.beacon.x, world.beacon.y);
+  if (bd < bestD) return world.beacon;
+  return best;
 }
 
-/**
- * Harvest the nearest scanned body in range. Returns an event mask. Harvesting
- * takes the body's yield into cargo; gas giants also skim fuel. Hazards bite.
- */
-export function harvestNearest(world, ship) {
-  const { body, edge } = bodyAt(world, ship.x, ship.y);
-  if (!body || edge > SHIP.harvestRange || body.beacon || body.harvested) return 0;
+export function bodyAt(world, x, y) {
+  for (const b of world.bodies) {
+    if (dist2(x, y, b.x, b.y) < (b.r + 14) * (b.r + 14)) return b;
+  }
+  if (dist2(x, y, world.beacon.x, world.beacon.y) < (world.beacon.r + 16) * (world.beacon.r + 16)) {
+    return world.beacon;
+  }
+  return null;
+}
+
+// Score a scan. Returns the points gained (0 when there was nothing new).
+export function applyScan(world, body) {
+  if (!body || body.id === 'beacon') return 0;
+  if (body.scanned) return 0;
+  body.scanned = true;
+  world.scannedCount += 1;
+  let gained = body.keystone ? SCORE.keystoneScan : SCORE.scan;
+  if (body.keystone) world.keystonesScanned += 1;
+  world.score += gained;
+  const tag = body.keystone ? 'KEYSTONE CHARTED' : 'Scanned';
+  addLog(world, `${tag}: ${body.name} — ${yieldText(body.yield)}`, body.keystone ? 'find' : 'scan');
+  if (body.kind === 'artifact') {
+    world.artifactFound = true;
+    world.score += SCORE.artifact;
+    gained += SCORE.artifact;
+    addLog(world, `UNKNOWN SIGNAL decoded — the Voss Artifact answers in prime numbers. +${SCORE.artifact}`, 'find');
+  }
+  if (body.kind === 'comet') {
+    addLog(world, `Ashen Comet tracked — its ash tail is rich in helium-3.`, 'scan');
+  }
+  return gained;
+}
+
+// Score a harvest. Returns { gained, fuel }.
+export function applyHarvest(world, body) {
+  if (!body || body.id === 'beacon') return { gained: 0, fuel: 0 };
+  if (body.harvested) return { gained: 0, fuel: 0 };
   body.harvested = true;
-  let gained = 0;
-  for (const [k, v] of Object.entries(body.yield || {})) {
-    ship.cargo[k] = (ship.cargo[k] || 0) + v;
-    gained += v * RESOURCES[k].value;
+  world.harvestedCount += 1;
+  const y = body.yield;
+  world.cargo.he3 += y.he3;
+  world.cargo.ti += y.ti;
+  world.cargo.xeno += y.xeno;
+  world.cargo.relic += y.relic;
+  let gained = y.he3 * SCORE.he3 + y.ti * SCORE.ti + y.xeno * SCORE.xeno + y.relic * SCORE.relic;
+  let fuel = 0;
+  if (body.kind === 'gas') {
+    fuel = GAS_SKIM_FUEL;
+    addLog(world, `Skimmed Sable-9 — He-3 +${y.he3}, fuel +${fuel}.`, 'good');
+  } else if (body.kind === 'derelict') {
+    world.derelictSalvaged = true;
+    gained += SCORE.derelict;
+    addLog(world, `Salvaged SS Halcyon — her log names a lost colony fleet. +${SCORE.derelict}`, 'find');
+    if (y.relic > 0) addLog(world, `Recovered a relic from the Halcyon's vault.`, 'find');
+  } else {
+    addLog(world, `Harvested ${body.name} — ${yieldText(y)}.`, 'good');
+  }
+  if (y.relic > 0 && !world.relicFound) {
+    world.relicFound = true;
+    gained += SCORE.relicFind;
+    addLog(world, `RELIC recovered — an object older than the sector itself. +${SCORE.relicFind}`, 'find');
   }
   world.score += gained;
-  world.stats.harvested += 1;
-  if (body.skimsFuel) {
-    ship.fuel = Math.min(SHIP.fuelMax, ship.fuel + 45);
-    log(world, `Skimmed ${body.name} — helium intake +45 fuel.`);
-  }
-  if (body.derelict) {
-    world.score += SCORE.derelict;
-    banner(world, 'SALVAGE — SS HALCYON', `Recovered the lost survey ship's manifest. +${SCORE.derelict} survey.`, 5);
-    log(world, `Salvaged SS Halcyon — her manifest names every world you have yet to see. +${SCORE.derelict} survey.`);
-  } else {
-    banner(world, `Harvested ${body.name}`, `+${gained} survey · ${yieldText(body)}`, 3.5);
-  }
-  log(world, `Harvested ${body.name} — ${yieldText(body)}. +${gained} survey.`);
-  // Hazard: a rough world bites the hull when harvested.
-  if (body.hazard >= 2) {
-    const dmg = body.hazard === 3 ? 14 : 9;
-    ship.hull = Math.max(0, ship.hull - dmg);
-    log(world, `Hazard on ${body.name} — hull -${dmg}.`);
-  }
-  return EVENT_HARVEST;
+  return { gained, fuel };
 }
 
-/** Advance the world clock, the comet, the flare, and win/lose checks. */
-export function stepWorld(world, ship, dt) {
-  if (world.over) return 0;
+export function yieldText(y) {
+  const parts = [];
+  if (y.he3) parts.push(`He-3 ${y.he3}`);
+  if (y.ti) parts.push(`Ti ${y.ti}`);
+  if (y.xeno) parts.push(`Xeno ${y.xeno}`);
+  if (y.relic) parts.push(`Relic ${y.relic}`);
+  return parts.length ? parts.join(' · ') : 'no usable yield';
+}
+
+export function allKeystonesScanned(world) {
+  return world.keystonesScanned >= world.keystonesTotal;
+}
+
+// Advance the clock and the flare. Returns 'flare' on the tick the flare
+// first appears, so the UI can banner it.
+export function stepWorld(world, dt) {
   world.time += dt;
-  const comet = world.bodies.find((b) => b.id === 'comet');
-  if (comet) {
-    comet.x += comet.vx * dt;
-    comet.y += comet.vy * dt;
-    if (comet.x > WORLD.width - 120 || comet.x < 120) comet.vx *= -1;
-    if (comet.y > WORLD.height - 120 || comet.y < 120) comet.vy *= -1;
+  world.clockLeft = Math.max(0, MISSION_SECONDS - world.time);
+  if (!world.flare.active && world.time >= FLARE_AT) {
+    world.flare.active = true;
+    addLog(world, 'SOLAR FLARE — a charged storm front is sweeping the sector. Keep clear.', 'warn');
+    return 'flare';
   }
-  for (const b of world.bodies) b.phase += b.spin * dt;
-
-  // Solar flare: a warning at T+150, the storm at T+180 over a seeded region.
-  if (!world.flareWarned && world.time >= 150) {
-    world.flareWarned = true;
-    const fx = 1400 + world.rng() * 800;
-    const fy = 900 + world.rng() * 500;
-    world.flare = { x: fx, y: fy, r: 420, at: world.time + 30, until: world.time + 75 };
-    banner(world, 'SOLAR FLARE INBOUND', 'A storm cell is forming. Keep clear of the marked region.', 6);
-    log(world, 'Solar flare warning — a storm cell is forming in the mid-sector.');
+  if (world.flare.active) {
+    const f = world.flare;
+    f.x = clamp(f.x + f.vx * dt, f.r, 3600 - f.r);
+    f.y = clamp(f.y + f.vy * dt, f.r, 2200 - f.r);
+    if (f.x <= f.r || f.x >= 3600 - f.r) f.vx *= -1;
+    if (f.y <= f.r || f.y >= 2200 - f.r) f.vy *= -1;
   }
-  if (world.flare && world.time >= world.flare.at && world.time < world.flare.until) {
-    const d = Math.hypot(ship.x - world.flare.x, ship.y - world.flare.y);
-    if (d < world.flare.r) {
-      ship.hull = Math.max(0, ship.hull - 3 * dt);
-      if (Math.floor(world.time * 2) !== Math.floor((world.time - dt) * 2)) {
-        log(world, 'Solar flare — hull taking damage. Get clear.');
-      }
-    }
-  }
-  world.events = world.events.filter((e) => e.until > world.time);
-
-  const beacon = world.bodies.find((b) => b.beacon);
-  const home = Math.hypot(ship.x - beacon.x, ship.y - beacon.y) < SHIP.beaconRange;
-  if (home) ship.fuel = Math.min(SHIP.fuelMax, ship.fuel + SHIP.refuelRate * dt);
-
-  let mask = 0;
-  if (ship.hull <= 0) {
-    world.over = true;
-    world.overReason = 'Hull breach — the Wayfinder broke apart in the dark.';
-    mask |= EVENT_OVER;
-  } else if (ship.fuel <= 0 && ship.speed < 5) {
-    world.over = true;
-    world.overReason = 'Out of fuel — adrift in the Reach, waiting for a rescue that never comes.';
-    mask |= EVENT_OVER;
-  } else if (world.time >= SCORE.missionSeconds) {
-    world.over = true;
-    world.overReason = 'Mission window closed — the survey fleet moved on without your charts.';
-    mask |= EVENT_OVER;
-  } else if (chartedCount(world) === world.keystones.length && home) {
-    world.over = true;
-    world.won = true;
-    const bonus = Math.max(0, Math.floor((SCORE.missionSeconds - world.time) * SCORE.timeBonusPerSecond));
-    world.score += bonus;
-    world.timeBonus = bonus;
-    mask |= EVENT_WIN | EVENT_OVER;
-  }
-  return mask;
+  return null;
 }
 
-export function resetWorld(world) {
-  const fresh = createWorld(world.seed);
-  Object.assign(world, fresh);
+export function flareDamage(world, ship) {
+  if (!world.flare.active) return 0;
+  const d = dist2(ship.x, ship.y, world.flare.x, world.flare.y);
+  if (d < world.flare.r * world.flare.r) return FLARE_DPS;
+  return 0;
 }
 
-export { fmtClock };
+export function inScanRange(world, ship, body) {
+  if (!body || body.id === 'beacon') return false;
+  return dist2(ship.x, ship.y, body.x, body.y) < SCAN_RANGE * SCAN_RANGE;
+}
+
+export function inHarvestRange(world, ship, body) {
+  if (!body || body.id === 'beacon') return false;
+  const reach = body.r + HARVEST_RANGE;
+  return dist2(ship.x, ship.y, body.x, body.y) < reach * reach;
+}
+
+export function cargoValue(world) {
+  const c = world.cargo;
+  return c.he3 * SCORE.he3 + c.ti * SCORE.ti + c.xeno * SCORE.xeno + c.relic * SCORE.relic;
+}

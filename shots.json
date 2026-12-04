@@ -1,1 +1,1 @@
-[{"name":"1-cover.jpg","query":"?shot=cover&seed=1"},{"name":"2-scan.jpg","query":"?shot=scan&seed=1"},{"name":"3-discovery.jpg","query":"?shot=discovery&seed=1"},{"name":"4-victory.jpg","query":"?shot=victory&seed=1"}]
+{"shots":[{"file":"1-cover.jpg","shot":"cover","url":"/?shot=cover&seed=1"},{"file":"2-scan.jpg","shot":"scan","url":"/?shot=scan&seed=1"},{"file":"3-discovery.jpg","shot":"discovery","url":"/?shot=discovery&seed=1"},{"file":"4-victory.jpg","shot":"victory","url":"/?shot=victory&seed=1"}]}

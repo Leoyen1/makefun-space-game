@@ -1,62 +1,59 @@
-// Kestrel Reach — input. One job: keyboard and mouse, turned into game controls.
-// WASD/arrows fly, Space scans, E harvests, click sets an autopilot target or
-// selects a body, M toggles the map zoom, P pauses, R restarts, H toggles help.
+// Keyboard + mouse. Tracks held keys, turns canvas clicks into world
+// coordinates, and hands discrete actions (scan / harvest / pause) to the
+// game through callbacks so this module never owns game state.
 
-export function createInput() {
-  return {
-    keys: new Set(),
-    mouse: { x: 0, y: 0, worldX: 0, worldY: 0, clicked: false, clickX: 0, clickY: 0 },
-    pressed: new Set(), // keys pressed since last consume
-  };
-}
+export function createInput(canvas, hooks) {
+  const keys = { up: false, down: false, left: false, right: false };
+  const pressed = new Set();
 
-export function attachInput(input, canvas) {
-  const down = (e) => {
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
-    if (!e.repeat) input.pressed.add(e.key.toLowerCase());
-    input.keys.add(e.key.toLowerCase());
-  };
-  const up = (e) => input.keys.delete(e.key.toLowerCase());
-  window.addEventListener('keydown', down);
-  window.addEventListener('keyup', up);
-  canvas.addEventListener('pointermove', (e) => {
-    const r = canvas.getBoundingClientRect();
-    input.mouse.x = e.clientX - r.left;
-    input.mouse.y = e.clientY - r.top;
-  });
-  canvas.addEventListener('pointerdown', (e) => {
-    const r = canvas.getBoundingClientRect();
-    input.mouse.x = e.clientX - r.left;
-    input.mouse.y = e.clientY - r.top;
-    input.mouse.clicked = true;
-    input.mouse.clickX = input.mouse.x;
-    input.mouse.clickY = input.mouse.y;
-  });
-  window.addEventListener('blur', () => input.keys.clear());
-}
-
-export function consumePressed(input, key) {
-  if (input.pressed.has(key)) {
-    input.pressed.delete(key);
-    return true;
+  function keyName(e) {
+    const k = e.key.toLowerCase();
+    if (k === 'w' || k === 'arrowup') return 'up';
+    if (k === 's' || k === 'arrowdown') return 'down';
+    if (k === 'a' || k === 'arrowleft') return 'left';
+    if (k === 'd' || k === 'arrowright') return 'right';
+    return null;
   }
-  return false;
-}
 
-export function endFrame(input) {
-  input.pressed.clear();
-  input.mouse.clicked = false;
-}
+  function onKeyDown(e) {
+    const dir = keyName(e);
+    if (dir) {
+      keys[dir] = true;
+      e.preventDefault();
+      return;
+    }
+    const k = e.key.toLowerCase();
+    if (k === ' ') { e.preventDefault(); if (!pressed.has(' ')) hooks.onScan(); pressed.add(' '); }
+    else if (k === 'e') { if (!pressed.has('e')) hooks.onHarvest(); pressed.add('e'); }
+    else if (k === 'p') { if (!pressed.has('p')) hooks.onPause(); pressed.add('p'); }
+    else if (k === 'm') { if (!pressed.has('m')) hooks.onMute(); pressed.add('m'); }
+    else if (k === 'r') { if (!pressed.has('r')) hooks.onRestart(); pressed.add('r'); }
+    else if (k === 'enter') { if (!pressed.has('enter')) hooks.onConfirm(); pressed.add('enter'); }
+  }
 
-/** Read the current fly controls from the keyboard state. */
-export function readControls(input) {
-  const k = input.keys;
-  const up = k.has('w') || k.has('arrowup');
-  const down = k.has('s') || k.has('arrowdown');
-  const left = k.has('a') || k.has('arrowleft');
-  const right = k.has('d') || k.has('arrowright');
+  function onKeyUp(e) {
+    const dir = keyName(e);
+    if (dir) keys[dir] = false;
+    pressed.delete(e.key.toLowerCase());
+  }
+
+  function onClick(e) {
+    const rect = canvas.getBoundingClientRect();
+    const sx = (e.clientX - rect.left) * (canvas.width / rect.width);
+    const sy = (e.clientY - rect.top) * (canvas.height / rect.height);
+    hooks.onClick(sx, sy);
+  }
+
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  canvas.addEventListener('click', onClick);
+
   return {
-    thrust: up ? 1 : down ? -1 : 0,
-    turn: (left ? -1 : 0) + (right ? 1 : 0),
+    keys,
+    dispose() {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      canvas.removeEventListener('click', onClick);
+    },
   };
 }
