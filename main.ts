@@ -7,6 +7,7 @@
 
 import { buildDossier } from './vendor/makefun-game.ts';
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -43,4 +44,9 @@ const dossier = buildDossier(outDir, {
   game_max_files: 993,
   game_max_bytes: 50331648,
 });
-writeFileSync(join(outDir, 'dossier.json'), dossier);
+const dossierPath = join(outDir, 'dossier.json');
+writeFileSync(dossierPath, dossier);
+// The grader reads /output as another user, so the dossier must be readable
+// by anyone whatever the process umask is (copied files already arrive
+// world-readable from the read-only repository).
+chmodSync(dossierPath, 0o644);
